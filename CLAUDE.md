@@ -59,7 +59,7 @@ Specs are source of truth. Code conforms to specs.
 ## Project Structure
 
 ```
-fluna-take-home/
+fluna-take-home-segun-oni/
 ├── CLAUDE.md                          ← This file
 ├── Makefile                           ← Phase tracking + dev targets
 ├── docs/                             ← Specs (designed before code)

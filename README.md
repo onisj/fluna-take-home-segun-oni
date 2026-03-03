@@ -14,7 +14,7 @@ Frontend POST
 **Project Structure:**
 
 ```
-fluna-take-home/
+fluna-take-home-segun-oni/
 ├── README.md
 ├── company-mention-monitor.json       <- n8n workflow (7 nodes)
 ├── migrations/
