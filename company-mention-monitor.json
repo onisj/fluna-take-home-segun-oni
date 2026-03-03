@@ -1,0 +1,222 @@
+{
+  "name": "Company Mention Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "company-mention-monitor",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "d4a8f2e1-1b3c-4d5e-9f6a-7b8c9d0e1f2a",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 340],
+      "webhookId": "company-mention-monitor"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Prepare Gemini Request ─────────────────────────────────────────────────\n// Implements: docs/integrations.md — Node 2\n//\n// Builds the Gemini API request with Google Search grounding.\n// Prompt instructs Gemini to search for climate/cleantech news\n// and return structured JSON matching docs/data-schema.md mentions_output shape.\n\nconst input = $input.first().json;\n\nconst prompt = [\n  `You are a climate tech and cleantech investment research analyst.`,\n  `Search for recent news mentions of \"${input.companyName}\" specifically in the context of climate technology, clean energy, sustainability, or cleantech investment.`,\n  ``,\n  `Find the most recent and relevant articles. Focus on:`,\n  `- Funding rounds, investments, or financial events`,\n  `- Technology developments or product launches`,\n  `- Partnerships, acquisitions, or strategic moves`,\n  `- Regulatory or policy impacts`,\n  `- Market position or competitive landscape`,\n  ``,\n  `For each relevant mention, extract:`,\n  `- headline: The article headline`,\n  `- date: Publication date (e.g., \"March 2026\")`,\n  `- source: Publisher name (e.g., \"Reuters\", \"Bloomberg\")`,\n  `- url: Full URL to the article`,\n  `- summary: 1-2 sentence summary of the article content`,\n  `- sentiment: \"positive\", \"negative\", or \"neutral\"`,\n  `- relevance: \"high\", \"medium\", or \"low\" (how relevant to climate/cleantech investment)`,\n  ``,\n  `Also determine:`,\n  `- overallSentiment: The dominant sentiment across all mentions`,\n  `- keyThemes: Array of 2-5 key themes identified across all coverage`,\n  ``,\n  `Return ONLY valid JSON (no markdown formatting, no code blocks) with this exact structure:`,\n  `{`,\n  `  \"companyName\": \"${input.companyName}\",`,\n  `  \"searchDate\": \"Month Year\",`,\n  `  \"totalMentionsFound\": <number>,`,\n  `  \"mentions\": [`,\n  `    {`,\n  `      \"headline\": \"...\",`,\n  `      \"date\": \"...\",`,\n  `      \"source\": \"...\",`,\n  `      \"url\": \"...\",`,\n  `      \"summary\": \"...\",`,\n  `      \"sentiment\": \"positive|negative|neutral\",`,\n  `      \"relevance\": \"high|medium|low\"`,\n  `    }`,\n  `  ],`,\n  `  \"overallSentiment\": \"positive|negative|neutral\",`,\n  `  \"keyThemes\": [\"theme1\", \"theme2\"]`,\n  `}`\n].join('\\n');\n\nconst geminiBody = {\n  contents: [{ parts: [{ text: prompt }] }],\n  tools: [{ google_search: {} }],\n  generationConfig: {\n    temperature: 0.2\n  }\n};\n\nreturn [{\n  json: {\n    ...input,\n    geminiUrl: `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${input.geminiApiKey}`,\n    geminiBody\n  }\n}];"
+      },
+      "id": "b1c2d3e4-5f6a-7b8c-9d0e-1f2a3b4c5d6e",
+      "name": "Prepare Gemini Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 340]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.geminiUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.geminiBody) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "c2d3e4f5-6a7b-8c9d-0e1f-2a3b4c5d6e7f",
+      "name": "Search with Gemini AI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 340],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Parse Response & Calculate Quality ────────────────────────────────────\n// Implements: docs/integrations.md — Node 4\n// Implements: docs/data-schema.md — quality_score + quality_details\n//\n// Parses the Gemini response, validates it against the mentions_output\n// schema from data-schema.md, and calculates a composite quality score.\n// Returns success:true/false for the IF node to route on.\n\nconst webhookData = $('Prepare Gemini Request').first().json;\nconst geminiResponse = $input.first().json;\n\ntry {\n  // ── Check for errors (per edge-cases.md) ─────────────────────────────\n\n  if (geminiResponse.error) {\n    const msg = geminiResponse.error.message\n      || geminiResponse.error.status\n      || JSON.stringify(geminiResponse.error);\n    throw new Error(`Gemini API error: ${msg}`);\n  }\n\n  if (!geminiResponse.candidates || !geminiResponse.candidates.length) {\n    throw new Error('Gemini returned no candidates');\n  }\n\n  const candidate = geminiResponse.candidates[0];\n\n  if (!candidate.content?.parts?.[0]?.text) {\n    if (candidate.finishReason === 'SAFETY') {\n      throw new Error('Gemini blocked the response due to safety filters');\n    }\n    throw new Error('No text content in Gemini response');\n  }\n\n  // ── Extract and clean JSON ──────────────────────────────────────────\n\n  let text = candidate.content.parts[0].text;\n\n  // Strip markdown code blocks if present (per edge-cases.md)\n  if (text.includes('```json')) {\n    text = text.replace(/```json\\n?/g, '').replace(/```\\n?/g, '');\n  } else if (text.includes('```')) {\n    text = text.replace(/```\\n?/g, '');\n  }\n  text = text.trim();\n\n  const mentionsOutput = JSON.parse(text);\n\n  // ── Validate against data-schema.md shape ───────────────────────────\n\n  if (!mentionsOutput.mentions || !Array.isArray(mentionsOutput.mentions)) {\n    mentionsOutput.mentions = [];\n  }\n  mentionsOutput.totalMentionsFound = mentionsOutput.mentions.length;\n  mentionsOutput.companyName = mentionsOutput.companyName || webhookData.companyName;\n  if (!mentionsOutput.searchDate) {\n    const now = new Date();\n    const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];\n    mentionsOutput.searchDate = `${months[now.getMonth()]} ${now.getFullYear()}`;\n  }\n\n  // ── Bonus 2: Quality score (per data-schema.md quality_details shape) ─\n  //\n  // Four dimensions, 25 points each:\n  //   1. Source Diversity — unique sources / total mentions\n  //   2. Completeness — filled fields / total fields\n  //   3. Recency — mentions with current/previous year dates\n  //   4. Relevance — mentions with \"high\" relevance rating\n\n  const mentions = mentionsOutput.mentions;\n  const total = mentions.length;\n\n  // 1. Source Diversity (0-25)\n  const uniqueSources = new Set(mentions.map(m => m.source).filter(Boolean)).size;\n  const diversityRatio = total > 0 ? uniqueSources / total : 0;\n  const sourceDiversityScore = total === 0\n    ? 0\n    : Math.min(25, Math.round(diversityRatio * 15) + Math.min(10, uniqueSources * 4));\n\n  // 2. Completeness (0-25)\n  const fields = ['headline', 'date', 'source', 'url', 'summary', 'sentiment', 'relevance'];\n  let filled = 0;\n  let totalFields = 0;\n  for (const m of mentions) {\n    for (const f of fields) {\n      totalFields++;\n      if (m[f] && String(m[f]).trim()) filled++;\n    }\n  }\n  const completenessPercent = totalFields > 0 ? filled / totalFields : 0;\n  const completenessScore = Math.round(completenessPercent * 25);\n\n  // 3. Recency (0-25)\n  const currentYear = new Date().getFullYear();\n  const recentCount = mentions.filter(m =>\n    m.date && (m.date.includes(String(currentYear)) || m.date.includes(String(currentYear - 1)))\n  ).length;\n  const recencyPercent = total > 0 ? recentCount / total : 0;\n  const recencyScore = Math.round(recencyPercent * 25);\n\n  // 4. Relevance (0-25)\n  const highRelevance = mentions.filter(m => m.relevance === 'high').length;\n  const relevancePercent = total > 0 ? highRelevance / total : 0;\n  const relevanceScore = Math.round(relevancePercent * 25);\n\n  const qualityScore = sourceDiversityScore + completenessScore + recencyScore + relevanceScore;\n\n  const qualityDetails = {\n    sourceDiversity: { score: sourceDiversityScore, uniqueSources, totalMentions: total },\n    completeness: { score: completenessScore, percent: Math.round(completenessPercent * 100) },\n    recency: { score: recencyScore, percent: Math.round(recencyPercent * 100) },\n    relevance: { score: relevanceScore, percent: Math.round(relevancePercent * 100) }\n  };\n\n  return [{\n    json: {\n      success: true,\n      recordId: webhookData.recordId,\n      supabaseUrl: webhookData.supabaseUrl,\n      supabaseServiceKey: webhookData.supabaseServiceKey,\n      mentionsOutput,\n      qualityScore,\n      qualityDetails\n    }\n  }];\n\n} catch (error) {\n  return [{\n    json: {\n      success: false,\n      recordId: webhookData.recordId,\n      supabaseUrl: webhookData.supabaseUrl,\n      supabaseServiceKey: webhookData.supabaseServiceKey,\n      errorMessage: error.message || 'Unknown error during processing'\n    }\n  }];\n}"
+      },
+      "id": "d3e4f5a6-7b8c-9d0e-1f2a-3b4c5d6e7f8a",
+      "name": "Parse Response & Calculate Quality",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 340]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "condition-success-check",
+              "leftValue": "={{ $json.success }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e4f5a6b7-8c9d-0e1f-2a3b-4c5d6e7f8a9b",
+      "name": "Processing Succeeded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1080, 340]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.supabaseUrl + '/rest/v1/company_mentions?id=eq.' + $json.recordId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $json.supabaseServiceKey }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $json.supabaseServiceKey }}"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=minimal"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'Completed', mentions_output: $json.mentionsOutput, quality_score: $json.qualityScore, quality_details: $json.qualityDetails }) }}",
+        "options": {}
+      },
+      "id": "f5a6b7c8-9d0e-1f2a-3b4c-5d6e7f8a9b0c",
+      "name": "Update Record - Completed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 220]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.supabaseUrl + '/rest/v1/company_mentions?id=eq.' + $json.recordId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $json.supabaseServiceKey }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $json.supabaseServiceKey }}"
+            },
+            {
+              "name": "Prefer",
+              "value": "return=minimal"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'Failed', error_message: $json.errorMessage }) }}",
+        "options": {}
+      },
+      "id": "a6b7c8d9-0e1f-2a3b-4c5d-6e7f8a9b0c1d",
+      "name": "Update Record - Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 480]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Prepare Gemini Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Gemini Request": {
+      "main": [
+        [
+          {
+            "node": "Search with Gemini AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search with Gemini AI": {
+      "main": [
+        [
+          {
+            "node": "Parse Response & Calculate Quality",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Response & Calculate Quality": {
+      "main": [
+        [
+          {
+            "node": "Processing Succeeded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Processing Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Update Record - Completed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Update Record - Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1",
+  "meta": {
+    "instanceId": "fluna-take-home"
+  },
+  "tags": []
+}
