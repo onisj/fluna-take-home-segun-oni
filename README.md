@@ -143,7 +143,7 @@ Within ~10-15 seconds, the status should update to `Completed` with full `mentio
 
 ## n8n Workflow Canvas
 
-> *(Add screenshot here after importing the workflow)*
+![n8n Workflow Canvas](img/img_workflow.png)
 
 The workflow has 7 nodes:
 
